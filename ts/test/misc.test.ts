@@ -1,16 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Cutoff, saveDot, State, type Node } from "../src/index.ts";
-
-function counted<A extends unknown[], R>(f: (...args: A) => R) {
-  const wrapped = (...args: A): R => {
-    wrapped.calls++;
-    return f(...args);
-  };
-  wrapped.calls = 0;
-  return wrapped;
-}
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+import { counted, sleep } from "./helpers.ts";
 
 describe("freeze", () => {
   test("takes the first value and stops depending on its child", () => {

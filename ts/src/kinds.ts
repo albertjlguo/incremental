@@ -22,16 +22,10 @@ export function arrayFoldCompute<A, Acc>(fold: ArrayFold<A, Acc>): Acc {
 // -------------------------------------------------------------------------------------
 // Unordered array fold
 
-function uafFullCompute<A, Acc>(fold: UnorderedArrayFold<A, Acc>): Acc {
-  let result = fold.init;
-  for (const child of fold.children) result = fold.f(result, child.valueExn());
-  return result;
-}
-
 export function uafCompute<A, Acc>(fold: UnorderedArrayFold<A, Acc>): Acc {
   if (fold.numChangesSinceLastFullCompute === fold.fullComputeEveryNChanges) {
     fold.numChangesSinceLastFullCompute = 0;
-    fold.foldValue = { value: uafFullCompute(fold) };
+    fold.foldValue = { value: arrayFoldCompute(fold) };
   }
   return fold.foldValue!.value;
 }

@@ -5,14 +5,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { State, type Node, type Observer } from "../src/index.ts";
-
-function rng(seed: number) {
-  let s = seed >>> 0;
-  return () => {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-    return s / 0x100000000;
-  };
-}
+import { rng } from "./helpers.ts";
 
 type Spec = (cache: Map<number, number>) => number;
 

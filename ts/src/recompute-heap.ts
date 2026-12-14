@@ -16,10 +16,6 @@ export class RecomputeHeap {
   heightLowerBound = 0;
   private nodesByHeight: (AnyNode | null)[] = [];
 
-  isEmpty(): boolean {
-    return this.length === 0;
-  }
-
   private link(node: AnyNode): void {
     const height = node.height;
     while (this.nodesByHeight.length <= height) this.nodesByHeight.push(null);
@@ -78,18 +74,12 @@ export class RecomputeHeap {
 
   removeMin(): AnyNode {
     if (this.length === 0) throw new Error("RecomputeHeap.removeMin on empty heap");
-    let node = this.nodesByHeight[this.heightLowerBound] ?? null;
-    while (node === null) {
-      this.heightLowerBound++;
-      if (this.heightLowerBound >= this.nodesByHeight.length) {
-        throw new Error("RecomputeHeap.removeMin unexpectedly reached end of heap");
-      }
-      node = this.nodesByHeight[this.heightLowerBound];
-    }
+    const height = this.minHeight();
+    const node = this.nodesByHeight[height]!;
     node.heightInRecomputeHeap = -1;
     this.length--;
     const next = node.nextInRecomputeHeap;
-    this.nodesByHeight[this.heightLowerBound] = next;
+    this.nodesByHeight[height] = next;
     if (next !== null) next.prevInRecomputeHeap = null;
     node.nextInRecomputeHeap = null;
     return node;

@@ -11,6 +11,8 @@ export class BalancedReducer<A> {
   private readonly values: (A | undefined)[];
   private readonly present: boolean[];
   private readonly dirty: boolean[];
+  /** Leaves that have never been set. [compute] requires this to be zero. */
+  private numUnset: number;
 
   constructor(
     private readonly len: number,
@@ -20,6 +22,7 @@ export class BalancedReducer<A> {
     let size = 1;
     while (size < len) size *= 2;
     this.size = size;
+    this.numUnset = len;
     this.values = new Array(2 * size).fill(undefined);
     this.present = new Array(2 * size).fill(false);
     this.dirty = new Array(2 * size).fill(false);
@@ -29,6 +32,7 @@ export class BalancedReducer<A> {
     if (index < 0 || index >= this.len) throw new Error("BalancedReducer.set: index out of range");
     let i = this.size + index;
     this.values[i] = value;
+    if (!this.present[i]) this.numUnset--;
     this.present[i] = true;
     // If a node is dirty then so are all its ancestors, so we can stop at the first one.
     for (i = i >> 1; i >= 1 && !this.dirty[i]; i = i >> 1) this.dirty[i] = true;
@@ -54,10 +58,8 @@ export class BalancedReducer<A> {
   }
 
   compute(): A {
-    for (let index = 0; index < this.len; index++) {
-      if (!this.present[this.size + index]) {
-        throw new Error(`BalancedReducer.compute: leaf ${index} has not been set`);
-      }
+    if (this.numUnset > 0) {
+      throw new Error(`BalancedReducer.compute: ${this.numUnset} leaves have not been set`);
     }
     this.computeAt(1);
     return this.values[1] as A;

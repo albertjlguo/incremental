@@ -16,8 +16,10 @@
 //   - [mapAsync] and [stabilizeAsync] are additions; see [stabilizeAsync].
 
 import { AdjustHeightsHeap } from "./adjust-heights-heap.ts";
+import { AlarmHeap } from "./alarm-heap.ts";
 import { BalancedReducer } from "./balanced-reducer.ts";
 import { never as cutoffNever } from "./cutoff.ts";
+import { createDependency } from "./expert.ts";
 import {
   arrayFoldCompute,
   expertAddChildEdge,
@@ -45,8 +47,6 @@ import {
   scopeHeight,
   scopeIsNecessary,
   scopeIsValid,
-  type Alarm,
-  type AlarmAction,
   type At,
   type AtIntervals,
   type BeforeOrAfter,
@@ -505,9 +505,7 @@ export class State {
       spec.type === "update"
         ? spec.update
         : (acc: Acc, oldValue: A, newValue: A) => f(spec.fInverse(acc, oldValue), newValue);
-    const main = this.createNode<Acc>({ type: "uninitialized" });
     const fold: UnorderedArrayFold<A, Acc> = {
-      main,
       init,
       f,
       update,
@@ -517,8 +515,7 @@ export class State {
       // Equal to [fullComputeEveryNChanges] so that the first computation is a full one.
       numChangesSinceLastFullCompute: fullComputeEveryNChanges,
     };
-    main.setKind({ type: "unorderedArrayFold", fold });
-    return main;
+    return this.createNode<Acc>({ type: "unorderedArrayFold", fold });
   }
 
   /** Like [unorderedArrayFold], but the result is [null] while any child is [null]. */
@@ -626,11 +623,10 @@ export class State {
     const reducer = new BalancedReducer<B>(children.length, reduce);
     const node = this.expertCreate(() => reducer.compute());
     children.forEach((child, i) => {
-      this.expertAddDependency(node, {
-        child,
-        onChange: (a: A) => reducer.set(i, f(a)),
-        index: null,
-      });
+      this.expertAddDependency(
+        node,
+        createDependency(child, (a) => reducer.set(i, f(a))),
+      );
     });
     return node;
   }
@@ -681,7 +677,7 @@ export class State {
   }
 
   bind2<A, B, R>(a: Node<A>, b: Node<B>, f: (a: A, b: B) => Node<R>): Node<R> {
-    return this.bind(this.map2(a, b, (x, y): [A, B] => [x, y]), ([x, y]) => f(x, y));
+    return this.bind(this.both(a, b), ([x, y]) => f(x, y));
   }
 
   bind3<A, B, C, R>(
@@ -700,8 +696,9 @@ export class State {
     nodes: N,
     f: (...values: Values<N>) => Node<R>,
   ): Node<R> {
-    return this.bind(this.all(nodes as readonly AnyNode[]), (values) =>
-      f(...(values as unknown as Values<N>)),
+    return this.bind(
+      this.mapN(nodes, (...values: Values<N>) => values),
+      (values) => f(...values),
     );
   }
 
@@ -757,11 +754,16 @@ export class State {
 
   /** A memoized thunk that runs [f] in the scope current now, whenever it is first called. */
   lazyFromFun<T>(f: () => T): () => T {
-    const scope = this.scope;
-    let result: { value: T } | null = null;
+    // Once forced, the thunk drops [f] and the scope, so that it does not keep the
+    // bind's subgraph alive just to hold a cached result.
+    let pending: { f: () => T; scope: Scope } | null = { f, scope: this.scope };
+    let result: T | undefined;
     return () => {
-      if (result === null) result = { value: this.withinScope(scope, f) };
-      return result.value;
+      if (pending !== null) {
+        result = this.withinScope(pending.scope, pending.f);
+        pending = null;
+      }
+      return result as T;
     };
   }
 
@@ -838,6 +840,11 @@ export class State {
 
   private checkIfUnnecessary(node: AnyNode): void {
     if (!node.isNecessary()) this.becameUnnecessary(node);
+  }
+
+  /** Puts [node] in the recompute heap unless it is already there. */
+  private queue(node: AnyNode): void {
+    if (!node.isInRecomputeHeap()) this.recomputeHeap.add(node);
   }
 
   /** Port of [became_unnecessary], with the recursion through children made explicit. */
@@ -930,12 +937,7 @@ export class State {
       this.adjustHeightsHeap.adjustHeights(this.recomputeHeap, child, parent);
     }
     this.propagateInvalidity();
-    if (
-      !parent.isInRecomputeHeap() &&
-      (parent.recomputedAt === NONE || child.changedAt > parent.recomputedAt)
-    ) {
-      this.recomputeHeap.add(parent);
-    }
+    if (parent.recomputedAt === NONE || child.changedAt > parent.recomputedAt) this.queue(parent);
   }
 
   /** Port of [change_child]. */
@@ -987,13 +989,13 @@ export class State {
     const kind = node.kind;
     switch (kind.type) {
       case "at":
-        this.removeAlarm(kind.at.clock, kind.at.alarm);
+        kind.at.clock.alarms.remove(kind.at.alarm);
         break;
       case "atIntervals":
-        this.removeAlarm(kind.atIntervals.clock, kind.atIntervals.alarm);
+        kind.atIntervals.clock.alarms.remove(kind.atIntervals.alarm);
         break;
       case "stepFunction":
-        this.removeAlarm(kind.stepFunction.clock, kind.stepFunction.alarm);
+        kind.stepFunction.clock.alarms.remove(kind.stepFunction.alarm);
         break;
       case "bindMain":
         this.invalidateNodesCreatedOnRhs(kind.bind.allNodesCreatedOnRhs);
@@ -1006,6 +1008,11 @@ export class State {
     // while it is being walked.
     for (const parent of node.parents) this.propagateInvalidityStack.push(parent);
     if (node.isInRecomputeHeap()) this.recomputeHeap.remove(node);
+  }
+
+  private invalidateAndPropagate(node: AnyNode): void {
+    this.invalidateNode(node);
+    this.propagateInvalidity();
   }
 
   private invalidateNodesCreatedOnRhs(first: AnyNode | null): void {
@@ -1041,7 +1048,7 @@ export class State {
       } else {
         // The node survives with an invalid child, so it must run to deal with it.
         if (node.kind.type === "expert") node.kind.expert.numInvalidChildren++;
-        if (!node.isInRecomputeHeap()) this.recomputeHeap.add(node);
+        this.queue(node);
       }
     }
   }
@@ -1049,16 +1056,32 @@ export class State {
   // ---------------------------------------------------------------------------------
   // Recomputing
 
-  private childValues(children: readonly AnyNode[]): unknown[] {
-    const values = new Array(children.length);
-    for (let i = 0; i < values.length; i++) values[i] = children[i].valueExn();
-    return values;
+  /** Calls [f] on the current values of [children], without allocating for small arities. */
+  private applyToChildValues<R>(f: (...values: any[]) => R, children: readonly AnyNode[]): R {
+    switch (children.length) {
+      case 1:
+        return f(children[0].valueExn());
+      case 2:
+        return f(children[0].valueExn(), children[1].valueExn());
+      case 3:
+        return f(children[0].valueExn(), children[1].valueExn(), children[2].valueExn());
+      default: {
+        const values = new Array(children.length);
+        for (let i = 0; i < values.length; i++) values[i] = children[i].valueExn();
+        return f(...values);
+      }
+    }
+  }
+
+  /** The bookkeeping common to every recomputation, synchronous or not. */
+  private startRecompute(node: AnyNode): void {
+    this.numNodesRecomputedCount++;
+    node.recomputedAt = this.stabilizationNum;
   }
 
   /** Port of [recompute]. */
   private recompute(node: AnyNode): void {
-    this.numNodesRecomputedCount++;
-    node.recomputedAt = this.stabilizationNum;
+    this.startRecompute(node);
     const kind = node.kind;
     switch (kind.type) {
       case "uninitialized":
@@ -1072,7 +1095,7 @@ export class State {
         this.maybeChangeValue(node, kind.var.value);
         return;
       case "map":
-        this.maybeChangeValue(node, kind.f(...this.childValues(kind.children)));
+        this.maybeChangeValue(node, this.applyToChildValues(kind.f, kind.children));
         return;
       case "mapAsync":
         throw new Error(`node ${node.id} is async; use stabilizeAsync instead of stabilize`);
@@ -1165,7 +1188,7 @@ export class State {
         const child = sf.child;
         if (child !== null && child.changedAt > sf.extractedStepFunctionFromChildAt) {
           sf.extractedStepFunctionFromChildAt = child.changedAt;
-          this.removeAlarm(sf.clock, sf.alarm);
+          sf.clock.alarms.remove(sf.alarm);
           const stepFunction = child.valueExn();
           sf.value = { value: stepFunction.init };
           stepFunctionSetSteps(sf, stepFunction.steps);
@@ -1181,15 +1204,14 @@ export class State {
         if (sf.nextStep === null) {
           if (sf.child === null) node.setKind({ type: "const", value });
         } else {
-          sf.alarm = this.addAlarm(sf.clock, sf.nextStep[0], sf.alarmAction);
+          sf.alarm = sf.clock.alarms.add(sf.nextStep[0], { type: "stepFunction", stepFunction: sf });
         }
         this.maybeChangeValue(node, value);
         return;
       }
       case "expert":
         if (!expertBeforeMainComputation(kind.expert)) {
-          this.invalidateNode(node);
-          this.propagateInvalidity();
+          this.invalidateAndPropagate(node);
         } else {
           this.maybeChangeValue(node, kind.expert.f());
         }
@@ -1201,8 +1223,7 @@ export class State {
     if (child.isValid()) {
       this.maybeChangeValue(parent, child.valueExn());
     } else {
-      this.invalidateNode(parent);
-      this.propagateInvalidity();
+      this.invalidateAndPropagate(parent);
     }
   }
 
@@ -1232,7 +1253,7 @@ export class State {
       } else if (parentKind.type === "unorderedArrayFold") {
         uafChildChanged(parentKind.fold, hadOldValue, oldValue, newValue);
       }
-      if (!parent.isInRecomputeHeap()) this.recomputeHeap.add(parent);
+      this.queue(parent);
     }
   }
 
@@ -1374,7 +1395,7 @@ export class State {
     if (v.setAt < this.stabilizationNum) {
       v.setAt = this.stabilizationNum;
       const watch = v.watch;
-      if (watch.isNecessary() && !watch.isInRecomputeHeap()) this.recomputeHeap.add(watch);
+      if (watch.isNecessary()) this.queue(watch);
     }
   }
 
@@ -1522,11 +1543,10 @@ export class State {
           const node = heap.removeMin();
           const kind = node.kind;
           if (kind.type === "mapAsync") {
-            this.numNodesRecomputedCount++;
-            node.recomputedAt = this.stabilizationNum;
+            this.startRecompute(node);
             pending.push(
               // [async] so that a synchronous throw from [f] becomes a rejection.
-              (async () => ({ node, value: await kind.f(...this.childValues(kind.children)) }))(),
+              (async () => ({ node, value: await this.applyToChildValues(kind.f, kind.children) }))(),
             );
           } else {
             this.recompute(node);
@@ -1556,61 +1576,7 @@ export class State {
   /** Creates a clock whose current time is [start]. */
   createClock(start: number): Clock {
     const now = this.var(start).internal;
-    return new Clock(this, { state: this, now, alarms: [] });
-  }
-
-  private addAlarm(clock: ClockInternal, at: number, action: AlarmAction): Alarm {
-    const alarm: Alarm = { at, action, heapIndex: clock.alarms.length };
-    clock.alarms.push(alarm);
-    this.alarmSiftUp(clock.alarms, alarm.heapIndex);
-    return alarm;
-  }
-
-  private removeAlarm(clock: ClockInternal, alarm: Alarm | null): void {
-    if (alarm === null || alarm.heapIndex < 0) return;
-    const alarms = clock.alarms;
-    const index = alarm.heapIndex;
-    const last = alarms.pop()!;
-    alarm.heapIndex = -1;
-    if (last !== alarm) {
-      alarms[index] = last;
-      last.heapIndex = index;
-      this.alarmSiftUp(alarms, index);
-      this.alarmSiftDown(alarms, last.heapIndex);
-    }
-  }
-
-  private alarmSiftUp(alarms: Alarm[], start: number): void {
-    let i = start;
-    while (i > 0) {
-      const parent = (i - 1) >> 1;
-      if (alarms[parent].at <= alarms[i].at) break;
-      this.alarmSwap(alarms, i, parent);
-      i = parent;
-    }
-  }
-
-  private alarmSiftDown(alarms: Alarm[], start: number): void {
-    let i = start;
-    for (;;) {
-      const left = 2 * i + 1;
-      const right = left + 1;
-      let smallest = i;
-      if (left < alarms.length && alarms[left].at < alarms[smallest].at) smallest = left;
-      if (right < alarms.length && alarms[right].at < alarms[smallest].at) smallest = right;
-      if (smallest === i) return;
-      this.alarmSwap(alarms, i, smallest);
-      i = smallest;
-    }
-  }
-
-  private alarmSwap(alarms: Alarm[], i: number, j: number): void {
-    const a = alarms[i];
-    const b = alarms[j];
-    alarms[i] = b;
-    alarms[j] = a;
-    b.heapIndex = i;
-    a.heapIndex = j;
+    return new Clock(this, { now, alarms: new AlarmHeap() });
   }
 
   /** @internal Port of [at]. */
@@ -1619,7 +1585,7 @@ export class State {
     const main = this.createNode<BeforeOrAfter>({ type: "uninitialized" });
     const at: At = { at: time, main, alarm: null, clock };
     main.setKind({ type: "at", at });
-    at.alarm = this.addAlarm(clock, time, { type: "at", at });
+    at.alarm = clock.alarms.add(time, { type: "at", at });
     return main;
   }
 
@@ -1641,9 +1607,7 @@ export class State {
     main.setKind({ type: "atIntervals", atIntervals });
     // The value is always [undefined], so it must never cut off in order to change.
     main.cutoff = cutoffNever;
-    atIntervals.alarm = this.addAlarm(
-      clock,
-      this.nextIntervalAlarmStrict(clock, base, interval),
+    atIntervals.alarm = clock.alarms.add(this.nextIntervalAlarmStrict(clock, base, interval),
       { type: "atIntervals", atIntervals },
     );
     return main;
@@ -1659,7 +1623,7 @@ export class State {
     const main = this.createNodeIn<T>(null, { type: "uninitialized" });
     const snapshot: Snapshot<T> = { main, at, before, valueAt, clock };
     main.setKind({ type: "snapshot", snapshot });
-    this.addAlarm(clock, at, { type: "snapshot", snapshot });
+    clock.alarms.add(at, { type: "snapshot", snapshot });
     return main;
   }
 
@@ -1667,7 +1631,7 @@ export class State {
   incrementalStepFunction<T>(clock: ClockInternal, child: Node<StepFunction<T>>): Node<T> {
     this.checkSameState([child]);
     const main = this.createNode<T>({ type: "uninitialized" });
-    const stepFunction = {
+    const stepFunction: StepFunctionNode<T> = {
       main,
       value: null,
       child,
@@ -1676,8 +1640,7 @@ export class State {
       nextStep: null,
       alarm: null,
       clock,
-    } as unknown as StepFunctionNode<T>;
-    stepFunction.alarmAction = { type: "stepFunction", stepFunction };
+    };
     main.setKind({ type: "stepFunction", stepFunction });
     return main;
   }
@@ -1685,7 +1648,7 @@ export class State {
   /** Forces [node] to be stale, and queues it if it is necessary. */
   private makeStale(node: AnyNode): void {
     node.recomputedAt = NONE;
-    if (node.needsToBeComputed() && !node.isInRecomputeHeap()) this.recomputeHeap.add(node);
+    if (node.needsToBeComputed()) this.queue(node);
   }
 
   /** @internal Port of [advance_clock]. */
@@ -1693,13 +1656,7 @@ export class State {
     this.ensureNotStabilizing("advanceClock", true);
     if (!(to > clock.now.value)) return;
     this.setVarWhileNotStabilizing(clock.now, to);
-    const fired: Alarm[] = [];
-    while (clock.alarms.length > 0 && clock.alarms[0].at <= to) {
-      const alarm = clock.alarms[0];
-      this.removeAlarm(clock, alarm);
-      fired.push(alarm);
-    }
-    for (const alarm of fired) {
+    for (const alarm of clock.alarms.popDue(to)) {
       const action = alarm.action;
       switch (action.type) {
         case "at": {
@@ -1713,9 +1670,7 @@ export class State {
         case "atIntervals": {
           const { main, base, interval } = action.atIntervals;
           if (main.isValid()) {
-            action.atIntervals.alarm = this.addAlarm(
-              clock,
-              this.nextIntervalAlarmStrict(clock, base, interval),
+            action.atIntervals.alarm = clock.alarms.add(this.nextIntervalAlarmStrict(clock, base, interval),
               action,
             );
             this.makeStale(main);
@@ -1759,15 +1714,12 @@ export class State {
   expertMakeStale(node: AnyNode): void {
     const e = this.expertOfNode(node);
     if (e === null) return;
-    if (expertMakeStale(e) && node.isNecessary() && !node.isInRecomputeHeap()) {
-      this.recomputeHeap.add(node);
-    }
+    if (expertMakeStale(e) && node.isNecessary()) this.queue(node);
   }
 
   /** @internal */
   expertInvalidate(node: AnyNode): void {
-    this.invalidateNode(node);
-    this.propagateInvalidity();
+    this.invalidateAndPropagate(node);
   }
 
   /** @internal */
@@ -1780,7 +1732,7 @@ export class State {
     // that child may be running on behalf of some other parent.
     if (node.isNecessary()) {
       this.addParent(edge.child, node, newChildIndex);
-      if (!node.isInRecomputeHeap()) this.recomputeHeap.add(node);
+      this.queue(node);
     }
   }
 
@@ -1804,7 +1756,7 @@ export class State {
     expertRemoveLastChildEdge(e);
     if (node.isNecessary()) {
       this.removeChild(edge.child, node, lastEdgeIndex);
-      if (!node.isInRecomputeHeap()) this.recomputeHeap.add(node);
+      this.queue(node);
       if (!edge.child.isValid()) e.numInvalidChildren--;
     }
   }

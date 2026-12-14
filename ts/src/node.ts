@@ -6,6 +6,7 @@
 // the parent is necessary. That asymmetry is what makes unobserved subgraphs free: a
 // change never reaches a node nobody is looking at.
 
+import type { AlarmHeap } from "./alarm-heap.ts";
 import { physEqual, type Cutoff } from "./cutoff.ts";
 import type { InternalObserver, Observer } from "./observer.ts";
 import type { State } from "./state.ts";
@@ -74,7 +75,6 @@ export interface ArrayFold<A, Acc> {
 }
 
 export interface UnorderedArrayFold<A, Acc> {
-  main: Node<Acc>;
   init: Acc;
   f: (acc: Acc, a: A) => Acc;
   update: (acc: Acc, oldValue: A, newValue: A) => Acc;
@@ -103,10 +103,8 @@ export interface Expert<T> {
 }
 
 export interface ClockInternal {
-  state: State;
   now: VarInternal<number>;
-  /** Binary min-heap on [at]. Replaces OCaml's timing wheel. */
-  alarms: Alarm[];
+  alarms: AlarmHeap;
 }
 
 export type AlarmAction =
@@ -156,7 +154,6 @@ export interface StepFunctionNode<T> {
   upcomingSteps: Iterator<readonly [number, T]>;
   nextStep: readonly [number, T] | null;
   alarm: Alarm | null;
-  alarmAction: AlarmAction;
   clock: ClockInternal;
 }
 

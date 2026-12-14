@@ -1,15 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Cutoff, State, type Node, type NodeUpdate, type ObserverUpdate } from "../src/index.ts";
-
-/** Wraps [f] so that the test can see how many times it ran. */
-function counted<A extends unknown[], R>(f: (...args: A) => R) {
-  const wrapped = (...args: A): R => {
-    wrapped.calls++;
-    return f(...args);
-  };
-  wrapped.calls = 0;
-  return wrapped;
-}
+import { counted, sleep } from "./helpers.ts";
 
 describe("basics", () => {
   test("map over a var", () => {
@@ -510,76 +501,7 @@ describe("scale", () => {
   });
 });
 
-describe("randomized against from-scratch evaluation", () => {
-  // A small deterministic PRNG so that failures reproduce.
-  function rng(seed: number) {
-    let s = seed >>> 0;
-    return () => {
-      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-      return s / 0x100000000;
-    };
-  }
-
-  for (const seed of [1, 2, 3, 4, 5]) {
-    test(`seed ${seed}`, () => {
-      const rand = rng(seed);
-      const pick = (n: number) => Math.floor(rand() * n);
-      const incr = new State();
-
-      const numVars = 8;
-      const vars = Array.from({ length: numVars }, () => incr.var(pick(10)));
-      // [spec[i]] recomputes node i from scratch given the current var values.
-      const nodes: Node<number>[] = vars.map((v) => v.watch());
-      const spec: (() => number)[] = vars.map((v) => () => v.value);
-      const calls: number[] = new Array(numVars).fill(0);
-
-      for (let i = numVars; i < 60; i++) {
-        const arity = 1 + pick(3);
-        const inputs = Array.from({ length: arity }, () => pick(i));
-        // [% m] with a small modulus makes cutoffs frequent.
-        const m = 2 + pick(5);
-        const f = (...xs: number[]) => xs.reduce((a, b) => a + b, i) % m;
-        const index = i;
-        calls.push(0);
-        nodes.push(
-          incr.mapN(
-            inputs.map((j) => nodes[j]),
-            (...xs: number[]) => {
-              calls[index]++;
-              return f(...xs);
-            },
-          ),
-        );
-        spec.push(() => f(...inputs.map((j) => spec[j]())));
-      }
-
-      const observers = new Map<number, ReturnType<Node<number>["observe"]>>();
-      for (let step = 0; step < 200; step++) {
-        const action = pick(10);
-        if (action < 5) {
-          vars[pick(numVars)].set(pick(10));
-        } else if (action < 8) {
-          const i = pick(nodes.length);
-          if (!observers.has(i)) observers.set(i, nodes[i].observe());
-        } else if (observers.size > 0) {
-          const keys = [...observers.keys()];
-          const i = keys[pick(keys.length)];
-          observers.get(i)!.disallowFutureUse();
-          observers.delete(i);
-        }
-        const callsBefore = [...calls];
-        incr.stabilize();
-        incr.invariant();
-        for (const [i, o] of observers) expect(o.value).toBe(spec[i]());
-        // No node function runs more than once per stabilization.
-        calls.forEach((c, i) => expect(c - callsBefore[i]).toBeLessThanOrEqual(1));
-      }
-    });
-  }
-});
-
 describe("stabilizeAsync", () => {
-  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
   test("async nodes at the same height run concurrently", async () => {
     const incr = new State();

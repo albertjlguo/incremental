@@ -1,14 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Expert, State, type Node } from "../src/index.ts";
-
-function counted<A extends unknown[], R>(f: (...args: A) => R) {
-  const wrapped = (...args: A): R => {
-    wrapped.calls++;
-    return f(...args);
-  };
-  wrapped.calls = 0;
-  return wrapped;
-}
+import { counted } from "./helpers.ts";
 
 describe("arrayFold", () => {
   test("folds in order and refolds on any change", () => {

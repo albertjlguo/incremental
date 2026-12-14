@@ -34,6 +34,7 @@ o.value; // 330
 | `expert1.ml` | `src/expert.ts` |
 | `reduce_balanced.ml` (and Core's `Balanced_reducer`) | `src/state.ts`, `src/balanced-reducer.ts` |
 | `step_function/` | `src/step-function.ts` |
+| Core's `Timing_wheel` (as used for alarms) | `src/alarm-heap.ts` |
 | `node_to_dot.ml` | `src/dot.ts` |
 
 By feature:

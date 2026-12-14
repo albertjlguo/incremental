@@ -1,0 +1,12 @@
+{
+  "name": "incremental-ts",
+  "version": "0.1.0",
+  "description": "TypeScript port of the core of Jane Street's Incremental",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "MIT"
+}

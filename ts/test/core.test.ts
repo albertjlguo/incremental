@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Cutoff, State, type Node, type NodeUpdate } from "../src/index.ts";
+import { Cutoff, State, type Node, type NodeUpdate, type ObserverUpdate } from "../src/index.ts";
 
 /** Wraps [f] so that the test can see how many times it ran. */
 function counted<A extends unknown[], R>(f: (...args: A) => R) {
@@ -98,9 +98,9 @@ describe("minimal recomputation", () => {
     expect(sum.calls).toBe(2);
 
     // Nothing changed, so nothing runs.
-    const before = incr.stats().numNodesRecomputed;
+    const before = incr.numNodesRecomputed;
     incr.stabilize();
-    expect(incr.stats().numNodesRecomputed).toBe(before);
+    expect(incr.numNodesRecomputed).toBe(before);
   });
 
   test("diamond: each node runs once and sees consistent inputs", () => {
@@ -303,7 +303,7 @@ describe("necessity", () => {
     o.disallowFutureUse();
     incr.stabilize();
     expect(f.calls).toBe(0);
-    expect(incr.stats().numActiveObservers).toBe(0);
+    expect(incr.numActiveObservers).toBe(0);
   });
 });
 
@@ -403,7 +403,7 @@ describe("on-update handlers", () => {
       .watch()
       .map((v) => v % 2)
       .observe();
-    const updates: NodeUpdate<number>[] = [];
+    const updates: ObserverUpdate<number>[] = [];
     o.onUpdate((u) => updates.push(u));
     incr.stabilize();
     x.set(4);
@@ -411,24 +411,24 @@ describe("on-update handlers", () => {
     x.set(5);
     incr.stabilize();
     expect(updates).toEqual([
-      { type: "necessary", value: 0 },
+      { type: "initialized", value: 0 },
       { type: "changed", oldValue: 0, newValue: 1 },
     ]);
   });
 
-  test("a handler added to an observer already in use starts with necessary", () => {
+  test("a handler added to an observer already in use starts with initialized", () => {
     const incr = new State();
     const x = incr.var(1);
     const o = x.watch().observe();
     incr.stabilize();
-    const updates: NodeUpdate<number>[] = [];
+    const updates: ObserverUpdate<number>[] = [];
     o.onUpdate((u) => updates.push(u));
     x.set(2);
     incr.stabilize();
     x.set(3);
     incr.stabilize();
     expect(updates).toEqual([
-      { type: "necessary", value: 2 },
+      { type: "initialized", value: 2 },
       { type: "changed", oldValue: 2, newValue: 3 },
     ]);
   });
@@ -440,14 +440,38 @@ describe("on-update handlers", () => {
     const ox = x.watch().observe();
     const oy = y.watch().observe();
     ox.onUpdate((u) => {
-      if (u.type !== "unnecessary" && u.type !== "invalidated") {
-        y.set(u.type === "necessary" ? u.value : u.newValue);
-      }
+      if (u.type !== "invalidated") y.set(u.type === "initialized" ? u.value : u.newValue);
     });
     incr.stabilize();
     expect(oy.value).toBe(0);
     incr.stabilize();
     expect(oy.value).toBe(1);
+  });
+
+  test("a handler registered by another handler waits for the next stabilization", () => {
+    const incr = new State();
+    const a = incr.var(1);
+    const b = incr.var(1);
+    a.watch().observe();
+    b.watch().observe();
+    const late: string[] = [];
+    let registered = false;
+    // Whichever node is handled first registers a handler on the other, which is still
+    // waiting to be handled in this same stabilization.
+    a.watch().onUpdate(() => {
+      if (!registered) b.watch().onUpdate((u) => late.push(`b:${u.type}`));
+      registered = true;
+    });
+    b.watch().onUpdate(() => {
+      if (!registered) a.watch().onUpdate((u) => late.push(`a:${u.type}`));
+      registered = true;
+    });
+    incr.stabilize();
+    expect(registered).toBe(true);
+    expect(late).toEqual([]);
+    incr.stabilize();
+    expect(late).toHaveLength(1);
+    expect(late[0]).toMatch(/^[ab]:necessary$/);
   });
 
   test("a handler that disallows its own observer stops that observer's other handlers", () => {

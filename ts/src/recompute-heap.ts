@@ -60,6 +60,12 @@ export class RecomputeHeap {
     this.length--;
   }
 
+  /** Moves [node], whose height was just raised, to the bucket for its new height. */
+  increaseHeight(node: AnyNode): void {
+    this.unlink(node);
+    this.link(node);
+  }
+
   /** The height of the lowest node in the heap, or [Infinity] if the heap is empty. */
   minHeight(): number {
     if (this.length === 0) {
